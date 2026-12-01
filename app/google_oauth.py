@@ -308,7 +308,12 @@ async def get_google_status(usuario: User = Depends(get_data_owner)):
     inicio (Docs) o si ya no hace falta mostrarlo ahí (en Ajustes se deja
     siempre, por si el usuario necesita reconectar).
     """
-    return {"conectado": bool(usuario.google_refresh_token)}
+    # "email" (v2.9): la cuenta de Google conectada (users.google_email), solo para mostrarla
+    # en Ajustes. Es None si todavía no se guardó (conexiones viejas): el frontend lo tolera.
+    return {
+        "conectado": bool(usuario.google_refresh_token),
+        "email": usuario.google_email if usuario.google_refresh_token else None,
+    }
 
 
 @router.get("/callback")
