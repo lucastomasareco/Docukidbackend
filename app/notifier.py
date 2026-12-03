@@ -21,12 +21,39 @@ el correo se manda desde su cuenta de Gmail hacia esa misma cuenta (un
 ningún remitente propio del proyecto.
 """
 import base64
+import os
 from datetime import date
 from email.mime.text import MIMEText
+from dotenv import load_dotenv
 from fastapi import HTTPException
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from .google_client import build_google_credentials
 from .models import User
+
+
+load_dotenv()  # para que también funcione leyendo el .env en local
+
+
+def _credenciales_remitente_docukids():
+    """
+    Credenciales de docukids@gmail.com (variable SENDER_REFRESH_TOKEN en Render).
+    Devuelve None si la variable no está: en ese caso se usa el comportamiento
+    original (el correo sale de la cuenta del usuario).
+    """
+    token = os.getenv("SENDER_REFRESH_TOKEN", "").strip()
+    if not token:
+        return None
+    credenciales = Credentials(
+        token=None,
+        refresh_token=token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=os.getenv("GOOGLE_CLIENT_ID"),
+        client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    )
+    credenciales.refresh(GoogleAuthRequest())
+    return credenciales
 
 
 def _armar_asunto_y_cuerpo(nombre_hijo: str, nombre_documento: str, fecha_vencimiento: date, dias_restantes: int) -> tuple[str, str]:
@@ -49,7 +76,7 @@ def _armar_asunto_y_cuerpo(nombre_hijo: str, nombre_documento: str, fecha_vencim
     return asunto, cuerpo
 
 
-def _construir_mensaje_raw(destinatario: str, asunto: str, cuerpo_texto: str) -> dict:
+def _construir_mensaje_raw(destinatario: str, asunto: str, cuerpo_texto: str, remitente: str | None = None) -> dict:
     """
     Arma el mensaje en el formato que pide la API de Gmail: un MIME
     codificado en base64 "url-safe" (con - y _ en vez de + y /, sin
@@ -57,6 +84,8 @@ def _construir_mensaje_raw(destinatario: str, asunto: str, cuerpo_texto: str) ->
     """
     mensaje = MIMEText(cuerpo_texto, _charset="utf-8")
     mensaje["to"] = destinatario
+    if remitente:
+        mensaje["from"] = remitente
     mensaje["subject"] = asunto
     raw = base64.urlsafe_b64encode(mensaje.as_bytes()).decode("utf-8")
     return {"raw": raw}
@@ -76,19 +105,16 @@ def enviar_aviso_vencimiento(
     si el envío falló para NO marcar el documento como "ya notificado" y
     así reintentar al día siguiente.
     """
-    credenciales = build_google_credentials(user, "Gmail")
-    servicio = build("gmail", "v1", credentials=credenciales)
+    credenciales_docukids = _credenciales_remitente_docukids()
+    credenciales_usuario = None
 
-    # Preferimos el email que guardamos en users.google_email durante el
-    # callback OAuth (ahorra una llamada HTTP extra en cada vencimiento).
-    # Puede ser None en un caso legítimo: usuarios que conectaron Google
-    # ANTES de que se agregara la columna y este backfill no se haya
-    # corrido sobre sus filas existentes. En ese caso hacemos fallback a
-    # getProfile().
+    # Preferimos el email guardado en users.google_email (ahorra una llamada).
     email_destino = user.google_email
 
     if not email_destino:
-        perfil = servicio.users().getProfile(userId="me").execute()
+        credenciales_usuario = build_google_credentials(user, "Gmail")
+        servicio_usuario = build("gmail", "v1", credentials=credenciales_usuario)
+        perfil = servicio_usuario.users().getProfile(userId="me").execute()
         email_destino = perfil.get("emailAddress")
 
     if not email_destino:
@@ -98,7 +124,15 @@ def enviar_aviso_vencimiento(
         )
 
     asunto, cuerpo = _armar_asunto_y_cuerpo(nombre_hijo, nombre_documento, fecha_vencimiento, dias_restantes)
-    
-    # Usamos el email de Google como destino, garantizando el recordatorio "a uno mismo"
-    mensaje = _construir_mensaje_raw(email_destino, asunto, cuerpo)
+
+    if credenciales_docukids:
+        # El correo sale DESDE docukids@gmail.com hacia el Gmail del usuario.
+        servicio = build("gmail", "v1", credentials=credenciales_docukids)
+        mensaje = _construir_mensaje_raw(email_destino, asunto, cuerpo, "Docukids <docukids@gmail.com>")
+    else:
+        # Sin SENDER_REFRESH_TOKEN: comportamiento original.
+        credenciales = credenciales_usuario or build_google_credentials(user, "Gmail")
+        servicio = build("gmail", "v1", credentials=credenciales)
+        mensaje = _construir_mensaje_raw(email_destino, asunto, cuerpo)
+
     servicio.users().messages().send(userId="me", body=mensaje).execute()
